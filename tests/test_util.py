@@ -228,3 +228,65 @@ def test__create_clients_minimal_config():
     assert 'wiregrid' in clients
     for client in clients['wiregrid'].values():
         assert client is None
+
+
+def _recording_ocsclient(calls, session):
+    """Return a mock OCSClient factory that records requested instance ids."""
+    def mock_client(instanceid, *args, **kwargs):
+        calls.append(instanceid)
+        client = MagicMock()
+        client.main.status = MagicMock(return_value=(None, None, session))
+        return client
+
+    return mock_client
+
+
+def _write_sorunlib_config(tmp_path, registry, labjack=None):
+    lines = ['---',
+             'smurf_failure_threshold: 2',
+             f"registry: '{registry}'"]
+    if labjack is not None:
+        lines += ['wiregrid:',
+                  f"  labjack: '{labjack}'"]
+    config = tmp_path / 'sorunlib_config.yaml'
+    config.write_text('\n'.join(lines) + '\n')
+    return str(config)
+
+
+def test_create_clients_uses_sorunlib_config_without_env(monkeypatch, tmp_path):
+    """Regression test for #270: an explicitly passed sorunlib_config is used
+    for every active-agent lookup, even when SORUNLIB_CONFIG is not set."""
+    monkeypatch.delenv('SORUNLIB_CONFIG', raising=False)
+    config = _write_sorunlib_config(tmp_path, 'custom-registry',
+                                    labjack='custom-labjack')
+    calls = []
+    with patch('sorunlib.util.OCSClient',
+               side_effect=_recording_ocsclient(calls, reg_session)):
+        clients = util.create_clients(sorunlib_config=config, test_mode=True)
+
+    assert 'acu' in clients
+    assert 'hwp' in clients
+    assert len(clients['smurf']) == 2
+    assert clients['wiregrid']['labjack'] is not None
+    # Core (3), wiregrid (3), and stimulator (3) lookups all use the registry
+    # from the config file handed to create_clients().
+    assert calls.count('custom-registry') == 9
+    assert 'custom-labjack' in calls
+
+
+def test_create_clients_config_argument_overrides_env(monkeypatch, tmp_path):
+    """Regression test for #270: the sorunlib_config argument takes precedence
+    over SORUNLIB_CONFIG for active-agent discovery."""
+    env_config = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              'data', 'minimal_config.yaml')
+    monkeypatch.setenv('SORUNLIB_CONFIG', env_config)
+    config = _write_sorunlib_config(tmp_path, 'custom-registry',
+                                    labjack='custom-labjack')
+    calls = []
+    with patch('sorunlib.util.OCSClient',
+               side_effect=_recording_ocsclient(calls, reg_session)):
+        clients = util.create_clients(sorunlib_config=config, test_mode=True)
+
+    assert len(clients['smurf']) == 2
+    assert calls.count('custom-registry') == 9
+    assert 'registry' not in calls
